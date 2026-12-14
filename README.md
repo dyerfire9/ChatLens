@@ -40,6 +40,6 @@ Open the URL printed by Vite. In WhatsApp, choose **Export chat → Without medi
 
 ### To do afterward
 
-- [ ] **Test the full workflow** — Compare totals across React, SQLite, and Power BI using Android and iPhone sample exports.
-- [ ] **Verify offline and mobile use** — Check importing without an internet connection and browsing on small screens.
-- [ ] **Document and demo** — Explain the flow from the WhatsApp export to Power BI and publish a demo with fictional chat data.
+- [ ] **Test the full workflow** - Compare totals across React, SQLite, and Power BI using Android and iPhone sample exports.
+- [ ] **Verify offline and mobile use** - Check importing without an internet connection and browsing on small screens.
+- [ ] **Document and demo** - Explain the flow from the WhatsApp export to Power BI and publish a demo with fictional chat data.
