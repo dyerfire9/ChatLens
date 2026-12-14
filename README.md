@@ -33,10 +33,10 @@ Open the URL printed by Vite. In WhatsApp, choose **Export chat → Without medi
 
 ### Future features
 
-- [ ] **Local data pipeline** — Parse exports in Python, store messages in SQLite, and aggregate counts by date and sender.
-- [ ] **Conversation insights** — Show counts by participant, busiest hours, and monthly activity.
-- [ ] **Keyword and phrase search** — Show matching messages with their sender and timestamp.
-- [ ] **Power BI dashboard** — Chart activity and participant counts from exported summary CSVs.
+- [ ] **Local data pipeline** - Parse exports in Python, store messages in SQLite, and aggregate counts by date and sender.
+- [ ] **Conversation insights** - Show counts by participant, busiest hours, and monthly activity.
+- [ ] **Keyword and phrase search** - Show matching messages with their sender and timestamp.
+- [ ] **Power BI dashboard** - Chart activity and participant counts from exported summary CSVs.
 
 ### To do afterward
 
