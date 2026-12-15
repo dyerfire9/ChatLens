@@ -1,13 +1,20 @@
 import argparse
 import re
 from dataclasses import dataclass, field
+from datetime import date, time
 from pathlib import Path
 
 
+CLOCK_PATTERN = (
+    r"(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})(?::(?P<second>[0-9]{2}))?"
+    r"(?:\s*(?P<period>[ap])\.?\s*m\.?)?"
+)
+CLOCK = re.compile(CLOCK_PATTERN, re.IGNORECASE)
 TIMESTAMP = (
     r"(?P<date>[0-9]{1,4}(?P<separator>[/.-])[0-9]{1,2}(?P=separator)[0-9]{1,4}),?"
-    r"\s+(?P<time>[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\s*[ap]\.?\s*m\.?)?)"
+    rf"\s+(?P<time>{CLOCK_PATTERN})"
 )
+DATE_ORDERS = ("MDY", "DMY")
 ANDROID_HEADER = re.compile(rf"^{TIMESTAMP}\s+[-\u2013\u2014]\s+(?P<entry>.*)$", re.IGNORECASE)
 IPHONE_HEADER = re.compile(rf"^\[\s*{TIMESTAMP}\s*\]\s+(?P<entry>.*)$", re.IGNORECASE)
 SENDER_MESSAGE = re.compile(r"^(?P<sender>.+?):[ \t]+(?P<text>.*)$")
@@ -34,9 +41,12 @@ class ChatMessage:
     def text(self) -> str:
         return "\n".join(self.lines)
 
+    @property
+    def timestamp(self) -> str:
+        return f"{self.date}T{self.time}"
 
-def parse_whatsapp_chat(text: str) -> list[ChatMessage]:
-    """Extract messages in export order, keeping dates in their original format."""
+
+def _extract_messages(text: str) -> list[ChatMessage]:
     messages = []
     current_message = None
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
@@ -78,12 +88,98 @@ def parse_whatsapp_chat(text: str) -> list[ChatMessage]:
     return messages
 
 
+def _date_candidates(raw_date: str) -> dict[str, date]:
+    first, middle, last = re.split(r"[/.-]", raw_date)
+    if len(first) == 4 and len(last) <= 2:
+        year = int(first)
+        month_day = {order: (int(middle), int(last)) for order in DATE_ORDERS}
+    elif len(first) <= 2 and len(last) in (2, 4):
+        year = int(last) + (2000 if len(last) == 2 else 0)
+        month_day = {"MDY": (int(first), int(middle)), "DMY": (int(middle), int(first))}
+    else:
+        return {}
+
+    candidates = {}
+    for order, (month, day) in month_day.items():
+        try:
+            candidates[order] = date(year, month, day)
+        except ValueError:
+            continue
+
+    return candidates
+
+
+def _normalize_time(raw_time: str, source_line: int) -> str:
+    clock = CLOCK.fullmatch(raw_time)
+    if clock is None:
+        raise ValueError(f"Invalid time {raw_time} on line {source_line}.")
+
+    hour = int(clock["hour"])
+    period = clock["period"]
+    try:
+        if period is not None:
+            if not 1 <= hour <= 12:
+                raise ValueError("Invalid 12-hour clock hour.")
+            hour = hour % 12 + (12 if period.lower() == "p" else 0)
+
+        return time(hour, int(clock["minute"]), int(clock["second"] or 0)).isoformat()
+    except ValueError:
+        raise ValueError(f"Invalid time {raw_time} on line {source_line}.") from None
+
+
+def parse_whatsapp_chat(text: str, date_order: str = "AUTO") -> list[ChatMessage]:
+    """Return messages in export order with ISO dates and local 24-hour times."""
+    if date_order not in ("AUTO", *DATE_ORDERS):
+        raise ValueError("Date order must be AUTO, MDY, or DMY.")
+
+    messages = _extract_messages(text)
+    possible_orders = list(DATE_ORDERS) if date_order == "AUTO" else [date_order]
+    dates_by_message = []
+    ambiguous_message = None
+
+    for message in messages:
+        candidates = _date_candidates(message.date)
+        if not candidates:
+            raise ValueError(f"Invalid date {message.date} on line {message.source_line}.")
+
+        possible_orders = [order for order in possible_orders if order in candidates]
+        if not possible_orders:
+            location = f"date {message.date} on line {message.source_line}"
+            if date_order != "AUTO":
+                raise ValueError(f"The {location} does not match --date-order {date_order}.")
+            raise ValueError(f"Inconsistent date order at {location}.")
+
+        if ambiguous_message is None and len(set(candidates.values())) > 1:
+            ambiguous_message = message
+
+        dates_by_message.append(candidates)
+
+    if len(possible_orders) > 1 and ambiguous_message is not None:
+        raise ValueError(
+            f"Ambiguous date {ambiguous_message.date} on line {ambiguous_message.source_line}. "
+            "Run again with --date-order MDY (month first) or --date-order DMY (day first)."
+        )
+
+    for message, candidates in zip(messages, dates_by_message, strict=True):
+        message.date = candidates[possible_orders[0]].isoformat()
+        message.time = _normalize_time(message.time, message.source_line)
+
+    return messages
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Import a local WhatsApp text export into SQLite."
     )
     parser.add_argument("export", type=Path, help="Path to the WhatsApp .txt export.")
     parser.add_argument("--db", type=Path, required=True, help="Path to the SQLite database.")
+    parser.add_argument(
+        "--date-order",
+        choices=("AUTO", *DATE_ORDERS),
+        default="AUTO",
+        type=str.upper,
+        help="Date order for numeric dates. Defaults to automatic detection.",
+    )
     args = parser.parse_args()
 
     try:
@@ -93,7 +189,11 @@ def main() -> None:
     except OSError as error:
         parser.exit(1, f"Could not read the export at {args.export}: {error.strerror}.\n")
 
-    messages = parse_whatsapp_chat(export_text)
+    try:
+        messages = parse_whatsapp_chat(export_text, args.date_order)
+    except ValueError as error:
+        parser.exit(1, f"{error}\n")
+
     if not messages:
         parser.exit(1, "No WhatsApp messages found. Choose a WhatsApp text export.\n")
 
