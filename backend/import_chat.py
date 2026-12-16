@@ -1,7 +1,10 @@
 import argparse
 import re
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, time
+from hashlib import sha256
 from pathlib import Path
 
 
@@ -167,6 +170,41 @@ def parse_whatsapp_chat(text: str, date_order: str = "AUTO") -> list[ChatMessage
     return messages
 
 
+def save_messages(database: Path, export_text: str, messages: list[ChatMessage]) -> None:
+    """Store or update the messages from one export in a single transaction."""
+    export_id = sha256(export_text.encode("utf-8")).hexdigest()
+    rows = (
+        (export_id, message.source_line, message.timestamp, message.sender, message.text)
+        for message in messages
+    )
+
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("BEGIN")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                export_id TEXT NOT NULL,
+                source_line INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                PRIMARY KEY (export_id, source_line)
+            )
+            """
+        )
+        connection.executemany(
+            """
+            INSERT INTO messages (export_id, source_line, timestamp, sender, text)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (export_id, source_line) DO UPDATE SET
+                timestamp = excluded.timestamp,
+                sender = excluded.sender,
+                text = excluded.text
+            """,
+            rows,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Import a local WhatsApp text export into SQLite."
@@ -197,9 +235,14 @@ def main() -> None:
     if not messages:
         parser.exit(1, "No WhatsApp messages found. Choose a WhatsApp text export.\n")
 
+    try:
+        save_messages(args.db, export_text, messages)
+    except sqlite3.Error as error:
+        parser.exit(1, f"Could not save messages to {args.db}: {error}.\n")
+
     print(f"WhatsApp export: {args.export}")
     print(f"SQLite destination: {args.db}")
-    print(f"Messages parsed: {len(messages)}")
+    print(f"Messages saved: {len(messages)}")
 
 
 if __name__ == "__main__":
