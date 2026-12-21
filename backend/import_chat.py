@@ -1,9 +1,11 @@
 import argparse
+import json
 import re
 import sqlite3
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import date, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -170,7 +172,120 @@ def parse_whatsapp_chat(text: str, date_order: str = "AUTO") -> list[ChatMessage
     return messages
 
 
-def save_messages(database: Path, export_text: str, messages: list[ChatMessage]) -> None:
+def _create_activity_views(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE VIEW IF NOT EXISTS daily_activity AS
+        SELECT export_id, substr(timestamp, 1, 10) AS day, sender,
+               count(*) AS message_count
+        FROM messages
+        GROUP BY export_id, day, sender
+        """
+    )
+    connection.execute(
+        """
+        CREATE VIEW IF NOT EXISTS hourly_activity AS
+        SELECT export_id, (CAST(strftime('%w', timestamp) AS INTEGER) + 6) % 7 AS weekday,
+               CAST(substr(timestamp, 12, 2) AS INTEGER) AS hour,
+               count(*) AS message_count
+        FROM messages
+        GROUP BY export_id, weekday, hour
+        """
+    )
+
+
+def _summarize_activity(connection: sqlite3.Connection, export_id: str) -> dict:
+    counts_by_day = defaultdict(Counter)
+    participant_totals = Counter()
+    participant_active_days = Counter()
+    for day, sender, count in connection.execute(
+        """
+        SELECT day, sender, message_count FROM daily_activity WHERE export_id = ?
+        """,
+        (export_id,),
+    ):
+        counts_by_day[day][sender] = count
+        participant_totals[sender] += count
+        participant_active_days[sender] += 1
+
+    if not counts_by_day:
+        raise ValueError("This export has no messages to summarize.")
+    if len(participant_totals) > 2:
+        raise ValueError("Activity summaries support one-to-one chats with up to two senders.")
+
+    senders = sorted(participant_totals)
+    first_day = date.fromisoformat(min(counts_by_day))
+    last_day = date.fromisoformat(max(counts_by_day))
+    calendar_days = (last_day - first_day).days + 1
+    total_messages = sum(participant_totals.values())
+    shared_days = [
+        sum(counts.values()) for counts in counts_by_day.values() if len(counts) == 2
+    ]
+    daily = {}
+    weekly = defaultdict(Counter)
+    monthly = defaultdict(Counter)
+    for offset in range(calendar_days):
+        day = first_day + timedelta(days=offset)
+        day_key = day.isoformat()
+        counts = counts_by_day.get(day_key, {})
+        by_sender = {sender: counts.get(sender, 0) for sender in senders}
+        daily[day_key] = by_sender
+        week_start = day - timedelta(days=day.weekday())
+        weekly[week_start.isoformat()].update(by_sender)
+        monthly[day_key[:7]].update(by_sender)
+
+    hour_totals = Counter()
+    weekday_totals = Counter()
+    weekday_hour_counts = [[0] * 24 for _ in range(7)]
+    for weekday, hour, count in connection.execute(
+        """
+        SELECT weekday, hour, message_count FROM hourly_activity WHERE export_id = ?
+        """,
+        (export_id,),
+    ):
+        hour_totals[hour] += count
+        weekday_totals[weekday] += count
+        weekday_hour_counts[weekday][hour] = count
+
+    # Break ties by using the earliest date, hour, or weekday.
+    peak_date = max(daily, key=lambda day: sum(daily[day].values()))
+    peak_hour = min(hour_totals, key=lambda hour: (-hour_totals[hour], hour))
+    peak_weekday = min(weekday_totals, key=lambda day: (-weekday_totals[day], day))
+
+    return {
+        "export_id": export_id,
+        "total_messages": total_messages,
+        "calendar_days": calendar_days,
+        "active_days": len(counts_by_day),
+        "shared_active_days": len(shared_days),
+        "average_messages_per_day": total_messages / calendar_days,
+        "average_messages_per_active_day": total_messages / len(counts_by_day),
+        "average_messages_per_shared_day": sum(shared_days) / len(shared_days) if shared_days else None,
+        "participants": {
+            sender: {
+                "message_count": participant_totals[sender],
+                "message_share": participant_totals[sender] / total_messages,
+                "active_days": participant_active_days[sender],
+            }
+            for sender in senders
+        },
+        "peak_date": {"value": peak_date, "message_count": sum(daily[peak_date].values())},
+        "peak_hour": {"value": peak_hour, "message_count": hour_totals[peak_hour]},
+        "peak_weekday": {"value": peak_weekday, "message_count": weekday_totals[peak_weekday]},
+        "weekday_hour_counts": weekday_hour_counts,  # Monday first, midnight first
+        "daily": daily,
+        "weekly": weekly,
+        "monthly": monthly,
+    }
+
+
+def save_messages(
+    database: Path,
+    export_text: str,
+    messages: list[ChatMessage],
+    *,
+    include_summary: bool = False,
+) -> dict | None:
     """Store or update the messages from one export in a single transaction."""
     export_id = sha256(export_text.encode("utf-8")).hexdigest()
     rows = (
@@ -203,6 +318,8 @@ def save_messages(database: Path, export_text: str, messages: list[ChatMessage])
             """,
             rows,
         )
+        _create_activity_views(connection)
+        return _summarize_activity(connection, export_id) if include_summary else None
 
 
 def main() -> None:
@@ -217,6 +334,11 @@ def main() -> None:
         default="AUTO",
         type=str.upper,
         help="Date order for numeric dates. Defaults to automatic detection.",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print one-to-one chat activity as JSON after importing.",
     )
     args = parser.parse_args()
 
@@ -236,9 +358,15 @@ def main() -> None:
         parser.exit(1, "No WhatsApp messages found. Choose a WhatsApp text export.\n")
 
     try:
-        save_messages(args.db, export_text, messages)
+        summary = save_messages(args.db, export_text, messages, include_summary=args.summary)
     except sqlite3.Error as error:
         parser.exit(1, f"Could not save messages to {args.db}: {error}.\n")
+    except ValueError as error:
+        parser.exit(1, f"{error}\n")
+
+    if summary is not None:
+        print(json.dumps(summary, indent=2))
+        return
 
     print(f"WhatsApp export: {args.export}")
     print(f"SQLite destination: {args.db}")
