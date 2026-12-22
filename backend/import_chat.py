@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, time, timedelta
 from hashlib import sha256
 from pathlib import Path
+from unicodedata import normalize
 
 
 CLOCK_PATTERN = (
@@ -279,14 +280,151 @@ def _summarize_activity(connection: sqlite3.Connection, export_id: str) -> dict:
     }
 
 
+def _phrase_key(phrase: str) -> str:
+    return " ".join(normalize("NFC", phrase.casefold()).split())
+
+
+def _search_messages(connection: sqlite3.Connection, export_id: str, query: str) -> dict:
+    folded_query = _phrase_key(query)
+    # Treat the phrase literally, with flexible whitespace between its words.
+    pattern = r"\s+".join(re.escape(part) for part in folded_query.split())
+    if re.match(r"\w", folded_query[0]):
+        pattern = r"(?<!\w)" + pattern
+    if re.match(r"\w", folded_query[-1]):
+        pattern += r"(?!\w)"
+    search_pattern = re.compile(pattern)
+
+    occurrences_by_sender = Counter()
+    matches = []
+    for source_line, timestamp, sender, text in connection.execute(
+        """
+        SELECT source_line, timestamp, sender, text
+        FROM messages
+        WHERE export_id = ?
+        ORDER BY timestamp, source_line
+        """,
+        (export_id,),
+    ):
+        occurrences_by_sender.setdefault(sender, 0)
+        if len(occurrences_by_sender) > 2:
+            raise ValueError("Search supports one-to-one chats with up to two senders.")
+
+        folded_text = normalize("NFC", text.casefold())
+        occurrences = sum(1 for _ in search_pattern.finditer(folded_text))
+        if occurrences:
+            occurrences_by_sender[sender] += occurrences
+            matches.append({
+                "source_line": source_line,
+                "timestamp": timestamp,
+                "sender": sender,
+                "text": text,
+                "occurrences": occurrences,
+            })
+
+    return {
+        "export_id": export_id,
+        "query": query,
+        "total_occurrences": sum(occurrences_by_sender.values()),
+        "matching_message_count": len(matches),
+        "occurrences_by_sender": occurrences_by_sender,
+        "matches": matches,
+    }
+
+
+def _saved_phrases(
+    connection: sqlite3.Connection,
+    export_id: str,
+    *,
+    pin_phrase: str | None,
+    unpin_phrase: str | None,
+) -> dict:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS saved_phrases (
+            export_id TEXT NOT NULL,
+            phrase_key TEXT NOT NULL,
+            phrase TEXT NOT NULL,
+            PRIMARY KEY (export_id, phrase_key)
+        )
+        """
+    )
+
+    if pin_phrase is not None:
+        phrase_key = _phrase_key(pin_phrase)
+        connection.execute(
+            """
+            INSERT INTO saved_phrases (export_id, phrase_key, phrase)
+            VALUES (?, ?, ?)
+            ON CONFLICT (export_id, phrase_key) DO NOTHING
+            """,
+            (export_id, phrase_key, pin_phrase),
+        )
+        phrase, = connection.execute(
+            "SELECT phrase FROM saved_phrases WHERE export_id = ? AND phrase_key = ?",
+            (export_id, phrase_key),
+        ).fetchone()
+        return {"export_id": export_id, "phrase": phrase, "pinned": True}
+
+    if unpin_phrase is not None:
+        connection.execute(
+            "DELETE FROM saved_phrases WHERE export_id = ? AND phrase_key = ?",
+            (export_id, _phrase_key(unpin_phrase)),
+        )
+        return {"export_id": export_id, "phrase": unpin_phrase, "pinned": False}
+
+    phrases = []
+    for (phrase,) in connection.execute(
+        "SELECT phrase FROM saved_phrases WHERE export_id = ? ORDER BY phrase_key",
+        (export_id,),
+    ):
+        result = _search_messages(connection, export_id, phrase)
+        matches = result["matches"]
+        phrases.append({
+            "phrase": phrase,
+            "total_occurrences": result["total_occurrences"],
+            "matching_message_count": result["matching_message_count"],
+            "occurrences_by_sender": result["occurrences_by_sender"],
+            "first_match": matches[0] if matches else None,
+            "latest_match": matches[-1] if matches else None,
+        })
+    return {"export_id": export_id, "saved_phrases": phrases}
+
+
 def save_messages(
     database: Path,
     export_text: str,
     messages: list[ChatMessage],
     *,
     include_summary: bool = False,
+    search_query: str | None = None,
+    pin_phrase: str | None = None,
+    unpin_phrase: str | None = None,
+    list_saved_phrases: bool = False,
 ) -> dict | None:
     """Store or update the messages from one export in a single transaction."""
+    if sum((
+        include_summary,
+        search_query is not None,
+        pin_phrase is not None,
+        unpin_phrase is not None,
+        list_saved_phrases,
+    )) > 1:
+        raise ValueError("Choose one chat report or saved phrase action at a time.")
+
+    if search_query is not None:
+        search_query = search_query.strip()
+        if not search_query:
+            raise ValueError("Enter a word or phrase with --search.")
+
+    pin_phrase = " ".join(pin_phrase.split()) if pin_phrase is not None else None
+    unpin_phrase = " ".join(unpin_phrase.split()) if unpin_phrase is not None else None
+    if pin_phrase == "" or unpin_phrase == "":
+        raise ValueError("Enter a word or phrase to pin or unpin.")
+
+    manages_saved_phrases = list_saved_phrases or pin_phrase is not None or unpin_phrase is not None
+    if manages_saved_phrases and len({message.sender for message in messages}) > 2:
+        raise ValueError("Saved phrases support one-to-one chats with up to two senders.")
+
     export_id = sha256(export_text.encode("utf-8")).hexdigest()
     rows = (
         (export_id, message.source_line, message.timestamp, message.sender, message.text)
@@ -319,6 +457,10 @@ def save_messages(
             rows,
         )
         _create_activity_views(connection)
+        if search_query is not None:
+            return _search_messages(connection, export_id, search_query)
+        if manages_saved_phrases:
+            return _saved_phrases(connection, export_id, pin_phrase=pin_phrase, unpin_phrase=unpin_phrase)
         return _summarize_activity(connection, export_id) if include_summary else None
 
 
@@ -335,10 +477,23 @@ def main() -> None:
         type=str.upper,
         help="Date order for numeric dates. Defaults to automatic detection.",
     )
-    parser.add_argument(
+    report = parser.add_mutually_exclusive_group()
+    report.add_argument(
         "--summary",
         action="store_true",
         help="Print one-to-one chat activity as JSON after importing.",
+    )
+    report.add_argument(
+        "--search",
+        metavar="PHRASE",
+        help="Search one-to-one chat messages and print the matches and counts as JSON.",
+    )
+    report.add_argument("--pin-phrase", metavar="PHRASE", help="Save a phrase for this chat.")
+    report.add_argument("--unpin-phrase", metavar="PHRASE", help="Remove a saved phrase from this chat.")
+    report.add_argument(
+        "--saved-phrases",
+        action="store_true",
+        help="List saved phrases with counts and first and latest matches as JSON.",
     )
     args = parser.parse_args()
 
@@ -358,14 +513,23 @@ def main() -> None:
         parser.exit(1, "No WhatsApp messages found. Choose a WhatsApp text export.\n")
 
     try:
-        summary = save_messages(args.db, export_text, messages, include_summary=args.summary)
+        result = save_messages(
+            args.db,
+            export_text,
+            messages,
+            include_summary=args.summary,
+            search_query=args.search,
+            pin_phrase=args.pin_phrase,
+            unpin_phrase=args.unpin_phrase,
+            list_saved_phrases=args.saved_phrases,
+        )
     except sqlite3.Error as error:
         parser.exit(1, f"Could not save messages to {args.db}: {error}.\n")
     except ValueError as error:
         parser.exit(1, f"{error}\n")
 
-    if summary is not None:
-        print(json.dumps(summary, indent=2))
+    if result is not None:
+        print(json.dumps(result, indent=2))
         return
 
     print(f"WhatsApp export: {args.export}")
