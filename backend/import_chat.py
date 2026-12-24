@@ -50,10 +50,6 @@ ANDROID_ATTACHMENT = re.compile(r"^(?P<name>.+?)\s+\(file attached\)(?:\s|$)", r
 VOICE_ATTACHMENT = re.compile(r"(?:^|[-_ ])(?:ptt|voice[-_ ](?:note|message))[-_ .]")
 STICKER_ATTACHMENT = re.compile(r"(?:^|[-_ ])(?:stk|sticker)[-_ .]")
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif"}
-RITUAL_PHRASES = {
-    "good_morning": ("good morning",),
-    "good_night": ("good night", "goodnight"),
-}
 # Keep flags, keycaps, skin tones, and joined emoji together when counting.
 # Emoji presentation ranges from Unicode 16.0, excluding flag and skin-tone components.
 EMOJI_PRESENTATION = (
@@ -365,21 +361,6 @@ def _top_counts(counts: Counter, label: str) -> list[dict]:
     ]
 
 
-def _saved_phrase_names(connection: sqlite3.Connection, export_id: str) -> list[str]:
-    exists = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'saved_phrases'"
-    ).fetchone()
-    if not exists:
-        return []
-    return [
-        phrase
-        for (phrase,) in connection.execute(
-            "SELECT phrase FROM saved_phrases WHERE export_id = ? ORDER BY phrase_key",
-            (export_id,),
-        )
-    ]
-
-
 def _conversation_metrics(
     connection: sqlite3.Connection,
     export_id: str,
@@ -395,23 +376,7 @@ def _conversation_metrics(
     monthly_media = defaultdict(Counter)
     emoji_by_sender = {sender: Counter() for sender in senders}
     monthly_emoji = defaultdict(Counter)
-    saved_phrases = set(_saved_phrase_names(connection, export_id))
-    firsts_by_key = {_phrase_key(phrase): phrase for phrase in sorted(saved_phrases)}
-    firsts_by_key.setdefault("i love you", "I love you")
-    first_phrase_patterns = {
-        phrase: re.compile(_phrase_pattern(phrase)) for phrase in firsts_by_key.values()
-    }
-    first_phrases = dict.fromkeys(first_phrase_patterns)
     first_media = dict.fromkeys(("voice_notes", "photos", "stickers"))
-    monthly_phrases = defaultdict(Counter)
-    ritual_patterns = {
-        ritual: re.compile("|".join(_phrase_pattern(phrase) for phrase in phrases))
-        for ritual, phrases in RITUAL_PHRASES.items()
-    }
-    rituals = {
-        ritual: {sender: {"occurrences": 0, "first_timestamp": None} for sender in senders}
-        for ritual in ritual_patterns
-    }
     previous_time = None
     previous_sender = None
     session_start = None
@@ -459,23 +424,6 @@ def _conversation_metrics(
         emoji_by_sender[sender].update(emoji_counts)
         monthly_emoji[month].update(emoji_counts)
 
-        folded_text = normalize("NFC", text.casefold())
-        for phrase, pattern in first_phrase_patterns.items():
-            occurrences = sum(1 for _ in pattern.finditer(folded_text))
-            if occurrences:
-                if first_phrases[phrase] is None:
-                    first_phrases[phrase] = location
-                if phrase in saved_phrases:
-                    monthly_phrases[month][phrase] += occurrences
-
-        for ritual, pattern in ritual_patterns.items():
-            occurrences = sum(1 for _ in pattern.finditer(folded_text))
-            if occurrences:
-                entry = rituals[ritual][sender]
-                entry["occurrences"] += occurrences
-                if entry["first_timestamp"] is None:
-                    entry["first_timestamp"] = timestamp
-
     shared_emoji = Counter()
     if len(senders) == 2:
         first_counts, second_counts = emoji_by_sender.values()
@@ -485,12 +433,10 @@ def _conversation_metrics(
     monthly_recaps = {}
     for month, sender_counts in monthly_totals.items():
         top_emoji = _top_counts(monthly_emoji[month], "emoji")
-        top_phrase = _top_counts(monthly_phrases[month], "phrase")
         monthly_recaps[month] = {
             "total_messages": sum(sender_counts.values()),
             "busiest_day": monthly_peaks.get(month),
             "favorite_emoji": top_emoji[0] if top_emoji else None,
-            "top_saved_phrase": top_phrase[0] if top_phrase else None,
             "media_shared": {kind: monthly_media[month][kind] for kind in media_totals},
         }
 
@@ -508,7 +454,6 @@ def _conversation_metrics(
             "median_messages": median(session_lengths),
             "longest_session": longest_session,
         },
-        "ritual_phrases": rituals,
         "media_shared": media_totals,
         "emoji_favorites": {
             "by_sender": {
@@ -516,7 +461,7 @@ def _conversation_metrics(
             },
             "shared": _top_counts(shared_emoji, "emoji"),
         },
-        "conversation_firsts": {"phrases": first_phrases, "media": first_media},
+        "conversation_firsts": {"media": first_media},
         "monthly_recaps": monthly_recaps,
     }
 
@@ -622,12 +567,8 @@ def _summarize_activity(
     }
 
 
-def _phrase_key(phrase: str) -> str:
-    return " ".join(normalize("NFC", phrase.casefold()).split())
-
-
-def _phrase_pattern(query: str) -> str:
-    folded_query = _phrase_key(query)
+def _search_pattern(query: str) -> str:
+    folded_query = normalize("NFC", query.casefold())
     # Treat the phrase literally, with flexible whitespace between its words.
     pattern = r"\s+".join(re.escape(part) for part in folded_query.split())
     if re.match(r"\w", folded_query[0]):
@@ -638,7 +579,7 @@ def _phrase_pattern(query: str) -> str:
 
 
 def _search_messages(connection: sqlite3.Connection, export_id: str, query: str) -> dict:
-    search_pattern = re.compile(_phrase_pattern(query))
+    search_pattern = re.compile(_search_pattern(query))
 
     occurrences_by_sender = Counter()
     matches = []
@@ -677,62 +618,6 @@ def _search_messages(connection: sqlite3.Connection, export_id: str, query: str)
     }
 
 
-def _saved_phrases(
-    connection: sqlite3.Connection,
-    export_id: str,
-    *,
-    pin_phrase: str | None,
-    unpin_phrase: str | None,
-) -> dict:
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS saved_phrases (
-            export_id TEXT NOT NULL,
-            phrase_key TEXT NOT NULL,
-            phrase TEXT NOT NULL,
-            PRIMARY KEY (export_id, phrase_key)
-        )
-        """
-    )
-
-    if pin_phrase is not None:
-        phrase_key = _phrase_key(pin_phrase)
-        connection.execute(
-            """
-            INSERT INTO saved_phrases (export_id, phrase_key, phrase)
-            VALUES (?, ?, ?)
-            ON CONFLICT (export_id, phrase_key) DO NOTHING
-            """,
-            (export_id, phrase_key, pin_phrase),
-        )
-        phrase, = connection.execute(
-            "SELECT phrase FROM saved_phrases WHERE export_id = ? AND phrase_key = ?",
-            (export_id, phrase_key),
-        ).fetchone()
-        return {"export_id": export_id, "phrase": phrase, "pinned": True}
-
-    if unpin_phrase is not None:
-        connection.execute(
-            "DELETE FROM saved_phrases WHERE export_id = ? AND phrase_key = ?",
-            (export_id, _phrase_key(unpin_phrase)),
-        )
-        return {"export_id": export_id, "phrase": unpin_phrase, "pinned": False}
-
-    phrases = []
-    for phrase in _saved_phrase_names(connection, export_id):
-        result = _search_messages(connection, export_id, phrase)
-        matches = result["matches"]
-        phrases.append({
-            "phrase": phrase,
-            "total_occurrences": result["total_occurrences"],
-            "matching_message_count": result["matching_message_count"],
-            "occurrences_by_sender": result["occurrences_by_sender"],
-            "first_match": matches[0] if matches else None,
-            "latest_match": matches[-1] if matches else None,
-        })
-    return {"export_id": export_id, "saved_phrases": phrases}
-
-
 def save_messages(
     database: Path,
     export_text: str,
@@ -740,34 +625,17 @@ def save_messages(
     *,
     include_summary: bool = False,
     search_query: str | None = None,
-    pin_phrase: str | None = None,
-    unpin_phrase: str | None = None,
-    list_saved_phrases: bool = False,
     session_gap_hours: int = DEFAULT_SESSION_GAP_HOURS,
 ) -> dict | None:
     """Store or update the messages from one export in a single transaction."""
-    if sum((
-        include_summary,
-        search_query is not None,
-        pin_phrase is not None,
-        unpin_phrase is not None,
-        list_saved_phrases,
-    )) > 1:
-        raise ValueError("Choose one chat report or saved phrase action at a time.")
+    if include_summary and search_query is not None:
+        raise ValueError("Choose either a summary or a search.")
 
     if search_query is not None:
         search_query = search_query.strip()
         if not search_query:
             raise ValueError("Enter a word or phrase with --search.")
 
-    pin_phrase = " ".join(pin_phrase.split()) if pin_phrase is not None else None
-    unpin_phrase = " ".join(unpin_phrase.split()) if unpin_phrase is not None else None
-    if pin_phrase == "" or unpin_phrase == "":
-        raise ValueError("Enter a word or phrase to pin or unpin.")
-
-    manages_saved_phrases = list_saved_phrases or pin_phrase is not None or unpin_phrase is not None
-    if manages_saved_phrases and len({message.sender for message in messages}) > 2:
-        raise ValueError("Saved phrases support one-to-one chats with up to two senders.")
     if session_gap_hours < 1:
         raise ValueError("Session gap must be at least one hour.")
 
@@ -805,8 +673,6 @@ def save_messages(
         _create_activity_views(connection)
         if search_query is not None:
             return _search_messages(connection, export_id, search_query)
-        if manages_saved_phrases:
-            return _saved_phrases(connection, export_id, pin_phrase=pin_phrase, unpin_phrase=unpin_phrase)
         return _summarize_activity(connection, export_id, session_gap_hours) if include_summary else None
 
 
@@ -840,13 +706,6 @@ def main() -> None:
         metavar="PHRASE",
         help="Search one-to-one chat messages and print the matches and counts as JSON.",
     )
-    report.add_argument("--pin-phrase", metavar="PHRASE", help="Save a phrase for this chat.")
-    report.add_argument("--unpin-phrase", metavar="PHRASE", help="Remove a saved phrase from this chat.")
-    report.add_argument(
-        "--saved-phrases",
-        action="store_true",
-        help="List saved phrases with counts and first and latest matches as JSON.",
-    )
     args = parser.parse_args()
 
     try:
@@ -871,9 +730,6 @@ def main() -> None:
             messages,
             include_summary=args.summary,
             search_query=args.search,
-            pin_phrase=args.pin_phrase,
-            unpin_phrase=args.unpin_phrase,
-            list_saved_phrases=args.saved_phrases,
             session_gap_hours=args.session_gap_hours,
         )
     except sqlite3.Error as error:
