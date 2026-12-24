@@ -239,10 +239,11 @@ def parse_whatsapp_chat(text: str, date_order: str = "AUTO") -> list[ChatMessage
     return messages
 
 
-def _create_activity_views(connection: sqlite3.Connection) -> None:
+def _create_activity_views(connection: sqlite3.Connection, *, temporary: bool = False) -> None:
+    create_view = "CREATE TEMP VIEW" if temporary else "CREATE VIEW"
     connection.execute(
-        """
-        CREATE VIEW IF NOT EXISTS daily_activity AS
+        f"""
+        {create_view} IF NOT EXISTS daily_activity AS
         SELECT export_id, substr(timestamp, 1, 10) AS day, sender,
                count(*) AS message_count
         FROM messages
@@ -250,8 +251,8 @@ def _create_activity_views(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute(
-        """
-        CREATE VIEW IF NOT EXISTS hourly_activity AS
+        f"""
+        {create_view} IF NOT EXISTS hourly_activity AS
         SELECT export_id, (CAST(strftime('%w', timestamp) AS INTEGER) + 6) % 7 AS weekday,
                CAST(substr(timestamp, 12, 2) AS INTEGER) AS hour,
                count(*) AS message_count

@@ -20,13 +20,29 @@ Open the URL printed by Vite. In WhatsApp, choose **Export chat → Without medi
 
 ![ChatLens WhatsApp file importer](docs/screenshots/S2.png)
 
+## Local analytics API
+
+Import a chat into SQLite, then start the API from the project root in PowerShell.
+
+```powershell
+py backend/import_chat.py "sample-chat.txt" --db "$env:LOCALAPPDATA\ChatLens.sqlite"
+py -m backend.api --db "$env:LOCALAPPDATA\ChatLens.sqlite"
+```
+
+The API listens on `127.0.0.1:8765` and reads from SQLite.
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /api/exports` | Saved one-to-one exports with participants and message counts |
+| `GET /api/exports/{export_id}/summary` | Activity, participant, streak, media, and recap metrics for one export |
+
 ## Tech stack
 
 | Area | Technologies |
 | --- | --- |
 | **Web app** | React, JavaScript (JSX), HTML, CSS, Browser File API |
 | **Build and lint** | Vite, Node.js, npm, Babel, React Compiler, ESLint |
-| **Local analytics** | Python CLI (`argparse`) and planned SQLite storage |
+| **Local analytics** | Python CLI, SQLite, and a local Python HTTP API |
 | **Reporting** | Power BI with CSV summary exports (planned) |
 
 ## Roadmap
