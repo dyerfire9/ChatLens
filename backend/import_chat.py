@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, time, timedelta
@@ -195,6 +196,56 @@ def _create_activity_views(connection: sqlite3.Connection) -> None:
     )
 
 
+def _longest_streak(days: Iterable[str]) -> dict:
+    best_days = 0
+    best_start = best_end = None
+    previous = None
+    streak_days = 0
+    streak_start = None
+
+    for day_key in sorted(days):
+        day = date.fromisoformat(day_key)
+        if previous is None or (day - previous).days != 1:
+            streak_start = day_key
+            streak_days = 0
+
+        streak_days += 1
+        if streak_days > best_days:
+            best_days = streak_days
+            best_start, best_end = streak_start, day_key
+
+        previous = day
+
+    return {"days": best_days, "start_date": best_start, "end_date": best_end}
+
+
+def _message_milestones(connection: sqlite3.Connection, export_id: str) -> list[dict]:
+    rows = connection.execute(
+        """
+        WITH ranked_messages AS (
+            SELECT source_line, timestamp, sender,
+                   row_number() OVER (ORDER BY timestamp, source_line) AS message_number
+            FROM messages
+            WHERE export_id = ?
+        )
+        SELECT message_number, source_line, timestamp, sender
+        FROM ranked_messages
+        WHERE message_number = 1 OR message_number % 1000 = 0
+        ORDER BY message_number
+        """,
+        (export_id,),
+    )
+    return [
+        {
+            "message_number": message_number,
+            "source_line": source_line,
+            "timestamp": timestamp,
+            "sender": sender,
+        }
+        for message_number, source_line, timestamp, sender in rows
+    ]
+
+
 def _summarize_activity(connection: sqlite3.Connection, export_id: str) -> dict:
     counts_by_day = defaultdict(Counter)
     participant_totals = Counter()
@@ -219,9 +270,9 @@ def _summarize_activity(connection: sqlite3.Connection, export_id: str) -> dict:
     last_day = date.fromisoformat(max(counts_by_day))
     calendar_days = (last_day - first_day).days + 1
     total_messages = sum(participant_totals.values())
-    shared_days = [
-        sum(counts.values()) for counts in counts_by_day.values() if len(counts) == 2
-    ]
+    shared_days = {
+        day: sum(counts.values()) for day, counts in counts_by_day.items() if len(counts) == 2
+    }
     daily = {}
     weekly = defaultdict(Counter)
     monthly = defaultdict(Counter)
@@ -261,7 +312,9 @@ def _summarize_activity(connection: sqlite3.Connection, export_id: str) -> dict:
         "shared_active_days": len(shared_days),
         "average_messages_per_day": total_messages / calendar_days,
         "average_messages_per_active_day": total_messages / len(counts_by_day),
-        "average_messages_per_shared_day": sum(shared_days) / len(shared_days) if shared_days else None,
+        "average_messages_per_shared_day": (
+            sum(shared_days.values()) / len(shared_days) if shared_days else None
+        ),
         "participants": {
             sender: {
                 "message_count": participant_totals[sender],
@@ -273,6 +326,9 @@ def _summarize_activity(connection: sqlite3.Connection, export_id: str) -> dict:
         "peak_date": {"value": peak_date, "message_count": sum(daily[peak_date].values())},
         "peak_hour": {"value": peak_hour, "message_count": hour_totals[peak_hour]},
         "peak_weekday": {"value": peak_weekday, "message_count": weekday_totals[peak_weekday]},
+        "longest_texting_streak": _longest_streak(counts_by_day),
+        "longest_shared_streak": _longest_streak(shared_days),
+        "message_milestones": _message_milestones(connection, export_id),
         "weekday_hour_counts": weekday_hour_counts,  # Monday first, midnight first
         "daily": daily,
         "weekly": weekly,
