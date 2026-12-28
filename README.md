@@ -1,8 +1,6 @@
 # ChatLens
 
-**ChatLens is a local-first web app for exploring and analyzing WhatsApp chats.** It turns a plain-text export into a readable conversation with a total message count, sender names, and timestamps. You can import exports from **Android or iPhone** and choose the date order when a date is ambiguous. The browser reads the file locally, so your messages **stay in your browser tab**.
-
-ChatLens will also let you **search for words and phrases**, see **how many messages each participant sent**, and find **the busiest times and how activity changes month to month**.
+**ChatLens is a local-first web app for exploring WhatsApp chats.** Preview Android and iPhone text exports in your browser, including multiline messages and ambiguous dates. For one-to-one chats, you can also save a copy on this computer, search messages, and explore weekly and monthly activity.
 
 ![ChatLens home page with a sample conversation](docs/screenshots/S1.png)
 
@@ -20,21 +18,43 @@ Open the URL printed by Vite. In WhatsApp, choose **Export chat → Without medi
 
 ![ChatLens WhatsApp file importer](docs/screenshots/S2.png)
 
-## Local analytics API
+## Local analytics and search
 
-Import a chat into SQLite, then start the API from the project root in PowerShell.
+The preview works without Python. To enable saving, open a second PowerShell terminal at the project root and run this command with Python 3.10 or later.
 
 ```powershell
-py backend/import_chat.py "sample-chat.txt" --db "$env:LOCALAPPDATA\ChatLens.sqlite"
-py -m backend.api --db "$env:LOCALAPPDATA\ChatLens.sqlite"
+py -m backend.api --db "$env:LOCALAPPDATA\ChatLens.sqlite" --allow-import
 ```
 
-The API listens on `127.0.0.1:8765` and reads from SQLite.
+Keep both terminals running. After importing a text file, choose **Save & analyze preview**. Use **Browse saved chats** to reopen a report. Switch between monthly and weekly counts or search for a word or phrase. Search ignores case and accepts line breaks between words.
+
+Previewing a file keeps it in the tab. Saving writes message text, sender names and timestamps to an unencrypted SQLite file. Clearing a preview or closing a report leaves saved data on disk. Reimporting the same export updates it. A changed export creates a separate report.
+
+Vite forwards requests under `/api/` to `127.0.0.1:8765`. Keep both servers on the loopback interface. To use an existing database in read-only mode, omit `--allow-import`. To import from the command line, run the following command.
+
+```powershell
+py backend/import_chat.py "sample-chat.txt" --db "$env:LOCALAPPDATA\ChatLens.sqlite" --summary
+```
 
 | Endpoint | Response |
 | --- | --- |
-| `GET /api/exports` | Saved one-to-one exports with participants and message counts |
-| `GET /api/exports/{export_id}/summary` | Activity, participant, streak, media, and recap metrics for one export |
+| `GET /api/exports` | Saved one-to-one chats and message counts |
+| `POST /api/exports` | Save a UTF-8 text export and return its summary when imports are enabled |
+| `GET /api/exports/{export_id}/summary` | Participant, streak, media and activity metrics |
+| `POST /api/exports/{export_id}/search` | Counts and matching messages for a plain-text query |
+
+Both POST routes require `X-ChatLens: 1`. For ambiguous dates, include `X-Date-Order: MDY` or `X-Date-Order: DMY` when saving.
+
+## Checks
+
+Run from the project root after installing frontend dependencies.
+
+```powershell
+py -m unittest backend.test_api
+node --test frontend/src/parseWhatsAppChat.test.js
+npm --prefix frontend run lint
+npm --prefix frontend run build
+```
 
 ## Tech stack
 
@@ -47,15 +67,4 @@ The API listens on `127.0.0.1:8765` and reads from SQLite.
 
 ## Roadmap
 
-### Future features
-
-- [ ] **Local data pipeline** - Parse exports in Python, store messages in SQLite, and aggregate counts by date and sender.
-- [ ] **Conversation insights** - Show counts by participant, busiest hours, and monthly activity.
-- [ ] **Keyword and phrase search** - Show matching messages with their sender and timestamp.
-- [ ] **Power BI dashboard** - Chart activity and participant counts from exported summary CSVs.
-
-### To do afterward
-
-- [ ] **Test the full workflow** - Compare totals across React, SQLite, and Power BI using Android and iPhone sample exports.
-- [ ] **Verify offline and mobile use** - Check importing without an internet connection and browsing on small screens.
-- [ ] **Document and demo** - Explain the flow from the WhatsApp export to Power BI and publish a demo with fictional chat data.
+- [ ] Export CSV summaries for a Power BI dashboard.

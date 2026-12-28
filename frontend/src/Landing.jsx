@@ -35,7 +35,7 @@ export default function Landing() {
             <a className="action action-primary" href="#import">Import a chat <span aria-hidden="true">&#8594;</span></a>
             <a className="guide-link" href="#how-it-works">How it works <span aria-hidden="true">&#8595;</span></a>
           </div>
-          <p className="privacy-note"><span className="privacy-dot" aria-hidden="true" />Your messages stay in this browser tab.</p>
+          <p className="privacy-note"><span className="privacy-dot" aria-hidden="true" />Previews stay in this tab. Save to your device for analytics.</p>
         </div>
 
         <figure className="hero-visual" aria-labelledby="sample-title">

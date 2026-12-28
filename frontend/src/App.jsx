@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import Landing, { SiteHeader } from './Landing.jsx'
+import Analytics from './Analytics.jsx'
 import { ChatDateError, parseWhatsAppChat } from './parseWhatsAppChat.js'
 
 const PAGE_SIZE = 50
@@ -24,6 +25,7 @@ function App() {
   const [isDragging, setIsDragging] = useState(false)
   const [page, setPage] = useState(0)
   const reading = useRef(false)
+  const importId = useRef(0)
 
   function finishImport(name, text, dateOrder) {
     setError('')
@@ -38,7 +40,7 @@ function App() {
         return
       }
 
-      setChat({ name, messages })
+      setChat({ name, messages, text, dateOrder, id: ++importId.current })
       setPage(0)
     } catch (failure) {
       if (failure instanceof ChatDateError && failure.exampleDate) {
@@ -159,12 +161,13 @@ function App() {
             )}
           </section>
 
+          <Analytics key={chat?.id ?? 0} chat={chat} />
           {chat && (
             <section className="panel preview" aria-labelledby="preview-title">
               <div className="preview-heading">
                 <h2 id="preview-title">Message preview</h2>
                 <button type="button" onClick={clearChat} disabled={isReading}>
-                  Clear chat
+                  Clear preview
                 </button>
               </div>
               {messageCount > PAGE_SIZE && (

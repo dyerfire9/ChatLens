@@ -618,6 +618,22 @@ def _search_messages(connection: sqlite3.Connection, export_id: str, query: str)
     }
 
 
+def initialize_database(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS messages (
+            export_id TEXT NOT NULL,
+            source_line INTEGER NOT NULL,
+            timestamp TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            text TEXT NOT NULL,
+            PRIMARY KEY (export_id, source_line)
+        )
+        """
+    )
+    _create_activity_views(connection)
+
+
 def save_messages(
     database: Path,
     export_text: str,
@@ -647,18 +663,7 @@ def save_messages(
 
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("BEGIN")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                export_id TEXT NOT NULL,
-                source_line INTEGER NOT NULL,
-                timestamp TEXT NOT NULL,
-                sender TEXT NOT NULL,
-                text TEXT NOT NULL,
-                PRIMARY KEY (export_id, source_line)
-            )
-            """
-        )
+        initialize_database(connection)
         connection.executemany(
             """
             INSERT INTO messages (export_id, source_line, timestamp, sender, text)
@@ -670,7 +675,6 @@ def save_messages(
             """,
             rows,
         )
-        _create_activity_views(connection)
         if search_query is not None:
             return _search_messages(connection, export_id, search_query)
         return _summarize_activity(connection, export_id, session_gap_hours) if include_summary else None

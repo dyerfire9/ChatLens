@@ -503,3 +503,20 @@ button:disabled {
 @media (prefers-reduced-motion: reduce) {
   .action { transition: none; }
 }
+.analytics, .report-search { display: grid; gap: 1rem; overflow-wrap: anywhere; }
+.analytics > *, .report-search > * { min-width: 0; }
+.report-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+.report-actions input, .report-actions select {
+  min-width: 0; border: 1px solid #b8cfc0; border-radius: .45rem; padding: .5rem; font: inherit;
+}
+.report-actions input { flex: 1 1 12rem; }
+.report-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: .6rem; }
+.report-stats p { background: #eff6ed; padding: .8rem; border-radius: .6rem; font-size: .85rem; }
+.report-stats strong { display: block; font-size: 1.3rem; color: var(--green); }
+.report-chart { max-height: 16rem; overflow: auto; }
+.report-row {
+  display: grid; grid-template-columns: minmax(5.6rem, 25%) 1fr auto;
+  gap: .7rem; align-items: center; padding: .3rem 0; font-variant-numeric: tabular-nums;
+}
+.report-row progress { width: 100%; min-width: 0; accent-color: var(--green); }
+.report-row:hover { background: #eff6ed; }

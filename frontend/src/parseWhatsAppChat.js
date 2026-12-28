@@ -68,6 +68,12 @@ export function parseWhatsAppChat(text, dateOrder = 'AUTO') {
     const message = senderPattern.exec(line.slice(entryStart).replace(/^[\u061c\u200e\u200f\ufeff]+/, ''))?.groups
     if (!message?.sender.trim()) continue
 
+    const [hour, minute, second = 0] = header.time.match(/\d+/g).map(Number)
+    const invalidHour = /[ap]/i.test(header.time) ? hour < 1 || hour > 12 : hour > 23
+    if (invalidHour || minute > 59 || second > 59) {
+      throw new ChatDateError(`Invalid time ${header.time} on line ${index + 1}.`)
+    }
+
     const dates = dateInterpretations(header.date, header.separator)
     if (!dates.MDY && !dates.DMY) {
       throw new ChatDateError(`The export contains an invalid date (${header.date}). Try a fresh WhatsApp export.`)

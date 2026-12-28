@@ -10,12 +10,17 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 
-from .import_chat import _create_activity_views, _summarize_activity
+from .import_chat import (
+    _create_activity_views, _search_messages, _summarize_activity,
+    initialize_database, parse_whatsapp_chat, save_messages,
+)
 
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 SUMMARY_PATH = re.compile(r"/api/exports/([0-9a-f]{64})/summary")
+SEARCH_PATH = re.compile(r"/api/exports/([0-9a-f]{64})/search")
+MAX_BYTES = 10 * 1024 * 1024
 
 
 def _list_exports(connection: sqlite3.Connection) -> list[dict]:
@@ -43,8 +48,9 @@ def _list_exports(connection: sqlite3.Connection) -> list[dict]:
 
 
 class ChatLensServer(ThreadingHTTPServer):
-    def __init__(self, database_uri: str, port: int):
+    def __init__(self, database_uri: str, port: int, import_path: Path | None = None):
         self.database_uri = database_uri
+        self.import_path = import_path
         super().__init__((HOST, port), ChatLensHandler)
 
 
@@ -60,7 +66,7 @@ class ChatLensHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:
+    def _local_request(self) -> bool:
         port = self.server.server_port
         allowed_hosts = {f"{HOST}:{port}", f"localhost:{port}"}
         if port == 80:
@@ -68,6 +74,62 @@ class ChatLensHandler(BaseHTTPRequestHandler):
         request_hosts = self.headers.get_all("Host", [])
         if len(request_hosts) != 1 or request_hosts[0].lower() not in allowed_hosts:
             self._send_json(400, {"error": "Use the local ChatLens API address."})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):\d+", origin):
+            self._send_json(403, {"error": "Use the local ChatLens app."})
+            return False
+        return True
+
+    def do_POST(self) -> None:
+        if not self._local_request():
+            return
+        search = SEARCH_PATH.fullmatch(self.path)
+        if not search and self.path != "/api/exports":
+            self._send_json(404, {"error": "API route not found."})
+            return
+        if not search and self.server.import_path is None:
+            self._send_json(403, {"error": "Restart the local API with --allow-import to save chats."})
+            return
+        if self.headers.get("X-ChatLens") != "1":
+            self._send_json(403, {"error": "Use the ChatLens app."})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= (2048 if search else MAX_BYTES):
+                self._send_json(413, {"error": "Request is empty or too large."})
+                return
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError("Incomplete request.")
+            text = raw.decode("utf-8-sig")
+            if search:
+                query = text.strip()
+                if not query:
+                    raise ValueError("Enter a word or phrase.")
+                with closing(sqlite3.connect(self.server.database_uri, uri=True)) as db:
+                    db.execute("BEGIN")
+                    if not db.execute("SELECT 1 FROM messages WHERE export_id = ? LIMIT 1", (search[1],)).fetchone():
+                        self._send_json(404, {"error": "Chat export not found."})
+                        return
+                    result = _search_messages(db, search[1], query)
+            else:
+                order = self.headers.get("X-Date-Order", "AUTO")
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                messages = parse_whatsapp_chat(text, order)
+                if not messages or len({m.sender for m in messages}) > 2:
+                    raise ValueError("Choose a one-to-one WhatsApp chat for analytics.")
+                result = save_messages(self.server.import_path, text, messages, include_summary=True)
+        except ValueError as error:
+            self._send_json(422, {"error": str(error)})
+            return
+        except sqlite3.Error:
+            self._send_json(503, {"error": "Could not access the local chat database."})
+            return
+        self._send_json(200, result)
+
+    def do_GET(self) -> None:
+        if not self._local_request():
             return
 
         path, _, _ = self.path.partition("?")
@@ -106,20 +168,25 @@ class ChatLensHandler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description="Serve ChatLens reports over a local HTTP API.")
     parser.add_argument("--db", type=Path, required=True, help="Path to the imported chat database.")
+    parser.add_argument("--allow-import", action="store_true", help="Allow saving chats from the local app.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Local port (default: 8765).")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535.")
 
-    database_uri = args.db.resolve().as_uri() + "?mode=ro"
+    database = args.db.resolve()
+    database_uri = database.as_uri() + "?mode=ro"
     try:
+        if args.allow_import:
+            with closing(sqlite3.connect(database)) as db, db:
+                initialize_database(db)
         with closing(sqlite3.connect(database_uri, uri=True)) as connection:
             connection.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
     except sqlite3.Error:
         parser.exit(1, "Could not open a ChatLens database. Import a chat with --db first.\n")
 
     try:
-        with ChatLensServer(database_uri, args.port) as server:
+        with ChatLensServer(database_uri, args.port, database if args.allow_import else None) as server:
             print(f"ChatLens API running at http://{HOST}:{args.port}/api/exports", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
